@@ -28,7 +28,18 @@ class ReflexCaptureAgent(CaptureAgent):
         super().__init__(index, time_for_computing)
         self.start = None
         self.last_positions = []
-        self.loop_threshold = 5
+        self.loop_threshold = 3
+
+        self.escape_mode = False
+        self.escape_timer = 0
+        self.escape_duration = 5  # steps to to escape
+        self.escape_target = None
+
+        self.stuck_counter = 0
+        self.stuck_threshold = 3
+        self.last_real_pos = None
+
+        self.patrol_index = 0
 
     def register_initial_state(self, game_state):
         self.start = game_state.get_agent_position(self.index)
@@ -36,37 +47,29 @@ class ReflexCaptureAgent(CaptureAgent):
         self.last_positions = []
 
     def detect_loop(self, current_pos):
-        """
-        Detects loops based on recent positions.
-        Returns True if stuck in a pattern.
-        """
         if current_pos is None:
             return False
-        
+
         self.last_positions.append(current_pos)
-        if len(self.last_positions) > self.loop_threshold:
+        if len(self.last_positions) > self.loop_threshold + 1:
             self.last_positions.pop(0)
 
-        # Need enough history to detect pattern
-        if len(self.last_positions) < self.loop_threshold:
-            return False
-        
-        # Check for oscillation between 2 positions (A-B-A-B-A)
-        unique_positions = set(self.last_positions)
-        if len(unique_positions) <= 2:
-            return True
-        
-        # Check for small cycle (A-B-C-A-B-C)
-        if len(unique_positions) <= 3:
-            # Count if positions repeat in pattern
-            position_counts = {}
-            for pos in self.last_positions:
-                position_counts[pos] = position_counts.get(pos, 0) + 1
-            
-            # If any position appears more than once, likely a loop
-            if any(count >= 2 for count in position_counts.values()):
+        # 1. Stuck in place: all recent positions are the same
+        if len(self.last_positions) >= self.loop_threshold:
+            if all(pos == self.last_positions[0] for pos in self.last_positions):
                 return True
-        
+
+        # 2. Simple oscillation: A-B-A pattern
+        seq = self.last_positions
+        if len(seq) >= 4 and len(set(seq[-4:])) <= 2:
+            return True
+
+        # 3. Small cycle detection: repeating subsequence
+        for size in (2, 3):
+            if len(seq) >= size * 2:
+                if seq[-size:] == seq[-2*size:-size]:
+                    return True
+
         return False
 
     def navigate_to_target(self, game_state, target):
@@ -224,51 +227,83 @@ class ReflexCaptureAgent(CaptureAgent):
 
     def get_escape_action(self, game_state):
         """
-        Emergency action when stuck in a loop.
-        If an enemy is adjacent, step back to previous position if possible.
-        Otherwise, try to move to a position we haven't been to recently.
-        If all else fails, pick a random action.
+        Escape:
+        - If enemy adjacent: pick action that maximizes min distance to enemies.
+        - Otherwise: choose/commit to a safe home-side target far from enemies,
+          start escape_mode for escape_duration steps and use A* to that target.
         """
         actions = game_state.get_legal_actions(self.index)
+        if not actions:
+            return Directions.STOP
         if 'Stop' in actions and len(actions) > 1:
             actions.remove('Stop')
 
-        if not actions:
-            return Directions.STOP
-
-        current_pos = game_state.get_agent_position(self.index)
-        # Find the last position that is not the current position
-        prev_pos = None
-        for pos in reversed(self.last_positions[:-1]):
-            if pos != current_pos:
-                prev_pos = pos
-                break
-
-        # Get positions we'd reach with each action
-        action_positions = []
-        for action in actions:
-            successor = game_state.generate_successor(self.index, action)
-            next_pos = successor.get_agent_position(self.index)
-            action_positions.append((action, next_pos))
-
-        # Check for adjacent enemies
+        my_pos = game_state.get_agent_position(self.index)
         enemies = [game_state.get_agent_state(i) for i in self.get_opponents(game_state)]
         enemy_positions = [e.get_position() for e in enemies if e.get_position() is not None]
-        adjacent_enemy = any(self.get_maze_distance(current_pos, ep) == 1 for ep in enemy_positions)
 
-        # If enemy is adjacent and possible, step back to previous position
-        if adjacent_enemy and prev_pos is not None:
-            for action, pos in action_positions:
-                if pos == prev_pos:
-                    return action
+        # If enemy adjacent, pick local action that maximizes distance to enemies plus novelty
+        if enemy_positions and any(self.get_maze_distance(my_pos, ep) <= 1 for ep in enemy_positions):
+            best_action = None
+            best_score = -float('inf')
+            for action in actions:
+                succ = game_state.generate_successor(self.index, action)
+                pos = succ.get_agent_position(self.index)
+                if pos is None:
+                    continue
+                # safety: min distance to enemies
+                min_dist = min(self.get_maze_distance(pos, ep) for ep in enemy_positions)
+                # novelty: prefer positions not recently visited
+                novelty = 1 if pos not in self.last_positions else -0.5
+                score = (min_dist * 2.0) + novelty
+                if score > best_score:
+                    best_score = score
+                    best_action = action
+            if best_action:
+                # Enter escape_mode to prevent flip-flop next ticks
+                self.escape_mode = True
+                self.escape_timer = self.escape_duration
+                self.escape_target = None
+                return best_action
 
-        # Prefer actions that take us to positions we haven't visited recently
-        unvisited_actions = [action for action, pos in action_positions if pos not in self.last_positions]
-        if unvisited_actions:
-            return random.choice(unvisited_actions)
+        # Otherwise choose a home-side safe retreat target far from enemies
+        home_positions = self.get_home_boundary_positions(game_state)
+        if not home_positions:
+            # fallback: prefer any action not in last_positions
+            unvisited = [a for a in actions if game_state.generate_successor(self.index, a).get_agent_position(self.index) not in self.last_positions]
+            return random.choice(unvisited) if unvisited else random.choice(actions)
 
-        # If all positions visited, pick a random action (force movement)
-        return random.choice(actions)
+        # score boundary positions by distance to nearest enemy (want far)
+        def safe_score(pos):
+            if not enemy_positions:
+                return 0
+            return min(self.get_maze_distance(pos, ep) for ep in enemy_positions)
+
+        # pick the boundary tile with maximum safe_score (farthest from enemies)
+        best_home = max(home_positions, key=safe_score)
+        self.escape_target = best_home
+        self.escape_mode = True
+        self.escape_timer = self.escape_duration
+
+        # Commit to moving towards escape_target using A* (ignore light ghost penalty to ensure retreat)
+        action = self.astar_navigate(game_state, self.escape_target, avoid_ghosts=False)
+        # If astar fails (STOP), fall back to local selection that increases distance
+        if action == Directions.STOP:
+            # local safety scoring as fallback
+            best_action = None
+            best_score = -float('inf')
+            for action in actions:
+                pos = game_state.generate_successor(self.index, action).get_agent_position(self.index)
+                if pos is None:
+                    continue
+                min_dist = min(self.get_maze_distance(pos, ep) for ep in enemy_positions) if enemy_positions else 0
+                novelty = 1 if pos not in self.last_positions else -0.5
+                score = (min_dist * 1.5) + novelty - (0 if pos != best_home else 0)
+                if score > best_score:
+                    best_score = score
+                    best_action = action
+            return best_action if best_action else random.choice(actions)
+        return action
 
     def get_closest_position(self, current_pos, positions):
         """
@@ -331,12 +366,46 @@ class AdaptativeAgent(ReflexCaptureAgent):
         Decide on an action dynamically based on current mode and situation.
         1. If carrying enough food, return home.
         2. If ghost is near and close to home, return home.
-        3. If stuck in loop, use escape action.
+        3. If stuck in loop or not moving, use escape action and/or switch mode.
         4. Otherwise, act based on current mode (offensive/defensive).
         """
         current_pos = game_state.get_agent_position(self.index)
         carrying = game_state.get_agent_state(self.index).num_carrying
 
+        # --- Stuck detection and forced mode switch ---
+        if self.last_real_pos == current_pos:
+            self.stuck_counter += 1
+        else:
+            self.stuck_counter = 0
+        self.last_real_pos = current_pos
+
+        if self.stuck_counter >= self.stuck_threshold:
+            # Switch mode to break deadlock
+            if self.mode == 'offensive':
+                self.mode = 'defensive'
+            else:
+                self.mode = 'offensive'
+            actions = game_state.get_legal_actions(self.index)
+            if 'Stop' in actions and len(actions) > 1:
+                actions.remove('Stop')
+            self.stuck_counter = 0
+            return random.choice(actions)
+        # ----------------------------------------------
+
+        # If currently in escape mode, decrement timer and continue retreating
+        if getattr(self, 'escape_mode', False):
+            if self.escape_timer > 0:
+                self.escape_timer -= 1
+                # If an escape_target was set, use A* to commit to it; otherwise use local escape
+                if self.escape_target:
+                    return self.astar_navigate(game_state, self.escape_target, avoid_ghosts=False)
+                else:
+                    return self.get_escape_action(game_state)
+            else:
+                # escape finished
+                self.escape_mode = False
+                self.escape_target = None
+                self.escape_timer = 0
 
         # If carrying enough food, start returning home
         if carrying >= 5:
@@ -355,6 +424,7 @@ class AdaptativeAgent(ReflexCaptureAgent):
             return self.return_to_base(game_state)
 
         if self.detect_loop(current_pos):
+            print(f"Agent {self.index}: Detected a loop. Escaping.")
             return self.get_escape_action(game_state)
 
         if self.mode == 'offensive':
@@ -377,6 +447,18 @@ class AdaptativeAgent(ReflexCaptureAgent):
 
         invaders = self.get_invaders(game_state)
         food_left = len(self.get_food(game_state).as_list())
+
+        # --- NEW LOGIC: If all visible enemies are on their own side, go offensive ---
+        opponents = [game_state.get_agent_state(i) for i in self.get_opponents(game_state)]
+        visible_opponents = [o for o in opponents if o.get_position() is not None]
+        if visible_opponents:
+            all_on_enemy_side = all(not o.is_pacman for o in visible_opponents)
+            if all_on_enemy_side:
+                self.mode = 'offensive'
+                return
+            else:
+                self.mode = 'defensive'
+                return
 
         # If there are invaders, always defend
         if invaders:
@@ -440,18 +522,31 @@ class AdaptativeAgent(ReflexCaptureAgent):
         # If stuck on the same boundary position for too long, go attack!
         if self.detect_loop(my_pos):
             # Go attack: switch to offensive mode for a while
+            print(f"Agent {self.index}: Detected patrol loop. Switching to offensive mode.")
             self.mode = 'offensive'
             return self.offensive_action(game_state)
 
-        # Patrol home boundary (move along boundary, not just to closest)
+        # --- Patrol path logic with reachability check ---
         boundary_positions = self.get_home_boundary_positions(game_state)
-        # Try to pick a boundary position not recently visited
-        unvisited = [pos for pos in boundary_positions if pos not in self.last_positions]
-        if unvisited:
-            target = self.get_closest_position(my_pos, unvisited)
-        else:
-            target = self.get_closest_position(my_pos, boundary_positions)
-        return self.navigate_to_target(game_state, target)
+        # Only keep reachable boundary positions
+        reachable_boundary = [pos for pos in boundary_positions
+                            if self.get_maze_distance(my_pos, pos) < float('inf')]
+        if not reachable_boundary:
+            # fallback: just pick a random legal action
+            actions = game_state.get_legal_actions(self.index)
+            if 'Stop' in actions and len(actions) > 1:
+                actions.remove('Stop')
+            return random.choice(actions)
+
+        if not hasattr(self, "patrol_index"):
+            self.patrol_index = 0
+        # Make sure patrol_index is within bounds
+        self.patrol_index = self.patrol_index % len(reachable_boundary)
+        patrol_target = reachable_boundary[self.patrol_index]
+        if my_pos == patrol_target:
+            self.patrol_index = (self.patrol_index + 1) % len(reachable_boundary)
+            patrol_target = reachable_boundary[self.patrol_index]
+        return self.navigate_to_target(game_state, patrol_target)
 
     # -----------------------
     # Utility behavioral helpers
@@ -481,6 +576,7 @@ class AdaptativeAgent(ReflexCaptureAgent):
         
         # If stuck in loop while retreating, use escape action
         if self.detect_loop(my_pos):
+            print(f"Agent {self.index}: Detected a loop while retreating. Escaping.")
             return self.get_escape_action(game_state)
         
         # If close to home, just go home
