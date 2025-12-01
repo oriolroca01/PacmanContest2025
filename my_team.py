@@ -134,57 +134,56 @@ class ReflexCaptureAgent(CaptureAgent):
         while not frontier.is_empty() and iterations < max_iterations:
             iterations += 1
             current_pos, path = frontier.pop()
-            
+
             # Goal test
             if current_pos == target:
-                # Return first action in path
                 return path[0] if path else Directions.STOP
-            
+
             # Skip if already explored
             if current_pos in explored:
                 continue
             explored.add(current_pos)
-            
-            # Get legal actions from current position
-            # We need to temporarily move agent to current_pos in our search
-            actions = game_state.get_legal_actions(self.index)
-            
-            for action in actions:
-                if action == Directions.STOP:
-                    continue
-                
-                # Generate successor
-                successor = game_state.generate_successor(self.index, action)
-                next_pos = successor.get_agent_position(self.index)
-                
-                # Skip if already explored
+
+            # Expand neighbors from the current search node using layout walls
+            x, y = int(current_pos[0]), int(current_pos[1])
+            layout = game_state.data.layout
+            neighbor_list = []
+            if not layout.is_wall((x + 1, y)):
+                neighbor_list.append(((x + 1, y), Directions.EAST))
+            if not layout.is_wall((x - 1, y)):
+                neighbor_list.append(((x - 1, y), Directions.WEST))
+            if not layout.is_wall((x, y + 1)):
+                neighbor_list.append(((x, y + 1), Directions.NORTH))
+            if not layout.is_wall((x, y - 1)):
+                neighbor_list.append(((x, y - 1), Directions.SOUTH))
+
+            for (next_pos, action) in neighbor_list:
                 if next_pos in explored:
                     continue
-                
-                # Calculate costs
-                # g(n): actual cost from start (path length)
+
                 new_path = path + [action]
                 g_cost = len(new_path)
-                
-                # h(n): heuristic cost to goal (maze distance)
-                h_cost = self.get_maze_distance(next_pos, target)
-                
-                # Add ghost penalty to f(n) if avoiding ghosts
+
+                try:
+                    h_cost = self.get_maze_distance(next_pos, target)
+                except Exception:
+                    h_cost = abs(next_pos[0] - target[0]) + abs(next_pos[1] - target[1])
+
                 ghost_penalty = 0
                 if avoid_ghosts and ghosts:
                     for ghost_pos in ghosts:
-                        dist_to_ghost = self.get_maze_distance(next_pos, ghost_pos)
-                        # Heavy penalty for being very close to ghosts
+                        try:
+                            dist_to_ghost = self.get_maze_distance(next_pos, ghost_pos)
+                        except Exception:
+                            dist_to_ghost = abs(next_pos[0] - ghost_pos[0]) + abs(next_pos[1] - ghost_pos[1])
                         if dist_to_ghost <= 1:
-                            ghost_penalty += 100  # Almost certain death
-                        elif dist_to_ghost <= 2:
+                            ghost_penalty += 100
+                        elif dist_to_ghost == 2:
                             ghost_penalty += 40
-                        elif dist_to_ghost <= 3:
+                        elif dist_to_ghost == 3:
                             ghost_penalty += 15
-                
-                # f(n) = g(n) + h(n) + ghost_penalty
+
                 f_cost = g_cost + h_cost + ghost_penalty
-                
                 frontier.push((next_pos, new_path), f_cost)
         
         # No path found - try greedy first
@@ -357,6 +356,12 @@ class AdaptativeAgent(ReflexCaptureAgent):
         self.preferred_role = preferred_role  # 'offensive' or 'defensive'
         self.mode = preferred_role
         self.returning_home = False
+        # Patrol state
+        self.patrol_waypoints = None
+        self.patrol_index = 0
+        self.patrol_linger = 3
+        self.patrol_stay = 0
+        self.boundary_recent = []
 
     ###############################################
     # CHOOSE ACTION
@@ -424,7 +429,6 @@ class AdaptativeAgent(ReflexCaptureAgent):
             return self.return_to_base(game_state)
 
         if self.detect_loop(current_pos):
-            print(f"Agent {self.index}: Detected a loop. Escaping.")
             return self.get_escape_action(game_state)
 
         if self.mode == 'offensive':
@@ -515,38 +519,56 @@ class AdaptativeAgent(ReflexCaptureAgent):
         invaders = self.get_invaders(game_state)
         my_pos = game_state.get_agent_position(self.index)
 
+        # Chase invaders if any
         if invaders:
             closest_invader = self.get_closest_position(my_pos, invaders)
             return self.astar_navigate(game_state, closest_invader, avoid_ghosts=False)
 
-        # If stuck on the same boundary position for too long, go attack!
+        # If we detect a loop while idle, break symmetry with a random legal move
         if self.detect_loop(my_pos):
-            # Go attack: switch to offensive mode for a while
-            print(f"Agent {self.index}: Detected patrol loop. Switching to offensive mode.")
-            self.mode = 'offensive'
-            return self.offensive_action(game_state)
-
-        # --- Patrol path logic with reachability check ---
-        boundary_positions = self.get_home_boundary_positions(game_state)
-        # Only keep reachable boundary positions
-        reachable_boundary = [pos for pos in boundary_positions
-                            if self.get_maze_distance(my_pos, pos) < float('inf')]
-        if not reachable_boundary:
-            # fallback: just pick a random legal action
             actions = game_state.get_legal_actions(self.index)
             if 'Stop' in actions and len(actions) > 1:
                 actions.remove('Stop')
-            return random.choice(actions)
+            return random.choice(actions) if actions else Directions.STOP
 
-        if not hasattr(self, "patrol_index"):
-            self.patrol_index = 0
-        # Make sure patrol_index is within bounds
-        self.patrol_index = self.patrol_index % len(reachable_boundary)
-        patrol_target = reachable_boundary[self.patrol_index]
-        if my_pos == patrol_target:
-            self.patrol_index = (self.patrol_index + 1) % len(reachable_boundary)
-            patrol_target = reachable_boundary[self.patrol_index]
-        return self.navigate_to_target(game_state, patrol_target)
+        # Choose a single guard target on our boundary (prefer corridor-like tiles)
+        if not hasattr(self, "guard_target") or self.guard_target is None:
+            boundary_positions = self.get_home_boundary_positions(game_state)
+
+            def open_neighbors(pos):
+                x, y = int(pos[0]), int(pos[1])
+                layout = game_state.data.layout
+                cnt = 0
+                if not layout.is_wall((x + 1, y)):
+                    cnt += 1
+                if not layout.is_wall((x - 1, y)):
+                    cnt += 1
+                if not layout.is_wall((x, y + 1)):
+                    cnt += 1
+                if not layout.is_wall((x, y - 1)):
+                    cnt += 1
+                return cnt
+
+            corridor_tiles = [p for p in boundary_positions if open_neighbors(p) <= 2]
+            candidates = corridor_tiles or boundary_positions
+
+            # Prefer the candidate closest to our start position
+            self.guard_target = self.get_closest_position(self.start, candidates) if candidates else None
+
+        # If we still have no target, do a safe random move
+        if not self.guard_target:
+            actions = game_state.get_legal_actions(self.index)
+            if 'Stop' in actions and len(actions) > 1:
+                actions.remove('Stop')
+            return random.choice(actions) if actions else Directions.STOP
+
+        # Move to/hold the guard tile
+        if my_pos == self.guard_target:
+            # Stay put unless loop detected (handled above)
+            actions = game_state.get_legal_actions(self.index)
+            return Directions.STOP if Directions.STOP in actions else random.choice(actions)
+
+        return self.astar_navigate(game_state, self.guard_target, avoid_ghosts=False)
 
     # -----------------------
     # Utility behavioral helpers
@@ -576,7 +598,6 @@ class AdaptativeAgent(ReflexCaptureAgent):
         
         # If stuck in loop while retreating, use escape action
         if self.detect_loop(my_pos):
-            print(f"Agent {self.index}: Detected a loop while retreating. Escaping.")
             return self.get_escape_action(game_state)
         
         # If close to home, just go home
