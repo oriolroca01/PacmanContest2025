@@ -1,6 +1,5 @@
 # my_team.py
-# Two Adaptative agents (identical). Compatible with the Berkeley Capture framework.
-# Saves no weights to disk by default (learning is per-execution). Add persistence if desired.
+# Two Adaptative agents (identical). 
 
 import random
 from capture_agents import CaptureAgent
